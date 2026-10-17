@@ -14,6 +14,7 @@
 #include "config.h"
 #include "logic.h"
 #include "file_open.h"
+#include "status_led.h"
 
 // One producer (RX task), one consumer (Arduino loop). SD calls only in consumer.
 struct Block { uint64_t ms; int64_t epoch; uint16_t len; uint8_t bytes[256]; };
@@ -23,6 +24,7 @@ uint32_t readSlot = 0; // Consumer-owned index, independent of sequence-counter 
 std::atomic<uint32_t> head{0}, tail{0};
 std::atomic<uint32_t> softwareDropped{0}, uartOverflow{0}, uartErrors{0}, mirrorDropped{0};
 std::atomic<bool> stopped{false};
+std::atomic<bool> captureReady{false};
 QueueHandle_t uartEvents = nullptr;
 StreamBufferHandle_t mirrorStream = nullptr;
 constexpr uart_port_t PORT = UART_NUM_0;
@@ -120,6 +122,7 @@ bool saveInfo() {
     return rename(TMP,INFO)==0;
 }
 void fail(const char *reason, int ioError = 0) {
+    statusLed::fault(); // Indicate the fault before any potentially slow SD I/O.
     lastIoErrno=ioError;
     stopped.store(true);
     loggerState=reason;
@@ -150,6 +153,7 @@ bool finishFile() {
     ++completedFiles;
     if(incompleteFiles) --incompleteFiles;
     if(!saveInfo()) { fail("INFO_WRITE_ERROR"); return false; }
+    statusLed::syncedThrough(lastRx);
     return true;
 }
 bool openFile(const Block &b) {
@@ -208,16 +212,22 @@ void rxTask(void *) {
     char line[384]; size_t lineLen=0; bool longLine=false;
     int64_t epochAnchor=0, lastObserved=0; uint64_t monoAnchor=0;
     Block b {}; uint32_t writeSlot=0;
+    while(!captureReady.load(std::memory_order_acquire)) delay(1);
     for(;;) {
         uart_event_t e;
         // Count hardware events; do not flush the RX ring (that discards more data).
         while(xQueueReceive(uartEvents,&e,0)==pdTRUE) {
-            if(e.type==UART_FIFO_OVF || e.type==UART_BUFFER_FULL) uartOverflow.fetch_add(1);
-            if(e.type==UART_FRAME_ERR || e.type==UART_PARITY_ERR) uartErrors.fetch_add(1);
+            if(e.type==UART_FIFO_OVF || e.type==UART_BUFFER_FULL) {
+                uartOverflow.fetch_add(1); statusLed::warning();
+            }
+            if(e.type==UART_FRAME_ERR || e.type==UART_PARITY_ERR) {
+                uartErrors.fetch_add(1); statusLed::warning();
+            }
         }
         int n=uart_read_bytes(PORT,b.bytes,sizeof(b.bytes),pdMS_TO_TICKS(10));
         if(n<=0) continue;
         b.ms=nowMs(); b.len=n;
+        statusLed::received(b.ms);
         for(int i=0;i<n;i++) {
             char c=static_cast<char>(b.bytes[i]);
             if(c=='\n') {
@@ -237,11 +247,13 @@ void rxTask(void *) {
         if(mirrorStream) {
             size_t mirrored=xStreamBufferSend(mirrorStream,b.bytes,n,0);
             mirrorDropped.fetch_add(n-mirrored);
+            if(mirrored<static_cast<size_t>(n)) statusLed::warning();
         }
         if(stopped.load()) { softwareDropped.fetch_add(n); continue; }
         uint32_t h=head.load(std::memory_order_relaxed);
         if(static_cast<uint32_t>(h-tail.load(std::memory_order_acquire))>=slots) {
             softwareDropped.fetch_add(n); // Preserve old blocks; stop permanently until reset.
+            statusLed::fault();
             stopped.store(true); continue;
         }
         pool[writeSlot]=b;
@@ -250,10 +262,12 @@ void rxTask(void *) {
     }
 }
 void fatalBoot(const char *reason) {
+    statusLed::fault();
     report(reason);
     for(;;) delay(1000);
 }
 void setup() {
+    statusLed::begin();
     // Use IDF UART0 directly: RX/TX are independent directions, no Serial.begin().
     uart_config_t u {};
     u.baud_rate=cfg::BAUD; u.data_bits=UART_DATA_8_BITS; u.parity=UART_PARITY_DISABLE;
@@ -262,9 +276,11 @@ void setup() {
     if(uart_param_config(PORT,&u)!=ESP_OK ||
        uart_set_pin(PORT,cfg::TX_PIN,cfg::RX_PIN,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE)!=ESP_OK ||
        uart_driver_install(PORT,cfg::UART_RX_BYTES,8192,64,&uartEvents,0)!=ESP_OK) {
+        statusLed::fault();
         for(;;) delay(1000);
     }
-    report("\r\n[LOGGER] v0.2.1: UART0 RX=3 TX=1 / SD 1-bit / 60s files / 5s flush");
+    if(!statusLed::startTask()) fatalBoot("[LOGGER][FATAL] LED task allocation failed.");
+    report("\r\n[LOGGER] v0.3.1: UART0 RX=3 TX=1 / SD 1-bit / 60s files / 5s flush / LED blue=33");
     pinMode(4,OUTPUT); digitalWrite(4,LOW);
     if(!psramFound()) fatalBoot("[LOGGER][FATAL] PSRAM not found. No capture started.");
     size_t free=heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
@@ -299,10 +315,12 @@ void setup() {
     }
     // Start tracker only AFTER READY: mount/scan is deliberately outside capture.
     uart_flush_input(PORT); xQueueReset(uartEvents);
-    report("[LOGGER] READY - start/restart tracker now.");
     if(xTaskCreatePinnedToCore(rxTask,"uart_rx",4096,nullptr,3,nullptr,0)!=pdPASS)
         fatalBoot("[LOGGER][FATAL] RX task allocation failed.");
     lastFlush=nowMs();
+    report("[LOGGER] READY - start/restart tracker now.");
+    statusLed::ready();
+    captureReady.store(true,std::memory_order_release);
 }
 void loop() {
     static bool faultHandled=false;
@@ -337,7 +355,10 @@ void loop() {
             readSlot=(readSlot+1)%slots;
             tail.store(t+1,std::memory_order_release);
         }
-        if(!stopped.load() && logFile && !syncFile(logFile)) fail("SD_SYNC_ERROR");
+        if(!stopped.load() && logFile) {
+            if(!syncFile(logFile)) fail("SD_SYNC_ERROR");
+            else statusLed::syncedThrough(lastRx);
+        }
         lastFlush=nowMs();
     }
     // Close nonempty windows even if the tracker stops transmitting.

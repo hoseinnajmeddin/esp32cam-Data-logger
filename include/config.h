@@ -16,4 +16,10 @@ constexpr uint64_t FILE_BUDGET = 1024 * 1024;
 constexpr uint64_t CARD_RESERVE = 2 * 1024 * 1024;
 constexpr bool MIRROR_TO_PC = true;  // Best effort; SD capture has priority.
 constexpr int SD_FREQ_KHZ = 10000;
+// GPIO33: on-board LED net; external blue LED is active-low.
+constexpr int BLUE_LED_PIN = 33;
+constexpr bool BLUE_LED_ACTIVE_LOW = true;
+constexpr uint64_t LED_SILENCE_MS = 5000;
+constexpr uint64_t LED_SLOW_HALF_MS = 500;
+constexpr uint64_t LED_FAST_HALF_MS = 125;
 }
