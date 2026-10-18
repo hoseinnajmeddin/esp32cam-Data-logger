@@ -15,6 +15,7 @@
 #include "logic.h"
 #include "file_open.h"
 #include "status_led.h"
+#include "ff.h"
 
 // One producer (RX task), one consumer (Arduino loop). SD calls only in consumer.
 struct Block { uint64_t ms; int64_t epoch; uint16_t len; uint8_t bytes[256]; };
@@ -60,38 +61,55 @@ uint64_t freeBytes() {
 // Rebuild counts from disk on every boot, or if the information file disappears.
 // .open.txt marks an unconfirmed/incomplete file and is never overwritten.
 bool scanLogs() {
-    File dir = SD_MMC.open("/logs");
-    if (!dir || !dir.isDirectory()) return false;
-    completedFiles = logBytes = incompleteFiles = 0;
-    maxDiskSession = 0;
-    uint32_t latestSession=0, latestNumber=0;
-    File f = dir.openNextFile();
-    while (f) {
-        if (!f.isDirectory()) {
-            const char *name = strrchr(f.name(), '/');
-            name = name ? name + 1 : f.name();
-            unsigned s=0, n=0; int pos=0;
-            if (sscanf(name, "%u-%u-time_%n", &s, &n, &pos)==2 && pos>0 && s>0 && n>0) {
-                size_t len = strlen(name);
-                if (len >= 4 && strcmp(name + len - 4, ".txt") == 0) {
-                    maxDiskSession = std::max(maxDiskSession, static_cast<uint32_t>(s));
-                    logBytes += f.size();
-                    if(s>latestSession || (s==latestSession && n>latestNumber)) {
-                        latestSession=s; latestNumber=n;
-                        snprintf(lastFile,sizeof(lastFile),"/logs/%s",name);
-                        lastFileState=strstr(name,".open.txt")?"INCOMPLETE":"COMPLETE";
-                    }
-                    if (strstr(name, ".open.txt")) ++incompleteFiles;
-                    else ++completedFiles;
-                }
-            }
-        }
-        f.close();
-        f = dir.openNextFile();
+    // This firmware mounts only one FAT volume: SD_MMC on drive 0.
+    // Read names and sizes directly from directory entries, without opening files.
+    FF_DIR dir {};
+    FRESULT result=f_opendir(&dir,"0:/logs");
+    if(result!=FR_OK) {
+        char text[96];
+        snprintf(text,sizeof(text),"[LOGGER][SCAN] open failed: FatFs=%u",unsigned(result));
+        report(text);
+        return false;
     }
-    dir.close();
+    uint64_t complete=0, incomplete=0, bytes=0;
+    uint32_t latestSession=0, latestNumber=0;
+    char latestPath[sizeof(lastFile)]="none";
+    const char *latestState="NONE";
+    FILINFO entry {};
+    for(;;) {
+        result=f_readdir(&dir,&entry);
+        if(result!=FR_OK || entry.fname[0]=='\0') break;
+        if(entry.fattrib & AM_DIR) continue;
+        const char *name=entry.fname;
+        unsigned sessionNo=0, number=0; int pos=0;
+        if(sscanf(name,"%u-%u-time_%n",&sessionNo,&number,&pos)!=2 ||
+           pos<=0 || sessionNo==0 || number==0) continue;
+        size_t len=strlen(name);
+        if(len<4 || strcmp(name+len-4,".txt")!=0) continue;
+        const bool unfinished=strstr(name,".open.txt")!=nullptr;
+        bytes+=static_cast<uint64_t>(entry.fsize);
+        if(unfinished) ++incomplete; else ++complete;
+        if(sessionNo>latestSession || (sessionNo==latestSession && number>latestNumber)) {
+            latestSession=sessionNo; latestNumber=number;
+            snprintf(latestPath,sizeof(latestPath),"/logs/%.*s",int(sizeof(latestPath)-7),name);
+            latestState=unfinished?"INCOMPLETE":"COMPLETE";
+        }
+    }
+    FRESULT closeResult=f_closedir(&dir);
+    if(result!=FR_OK || closeResult!=FR_OK) {
+        char text[96];
+        snprintf(text,sizeof(text),"[LOGGER][SCAN] read/close failed: FatFs=%u/%u",
+                 unsigned(result),unsigned(closeResult));
+        report(text);
+        return false; // Do not publish partially scanned totals.
+    }
+    completedFiles=complete; incompleteFiles=incomplete; logBytes=bytes;
+    maxDiskSession=latestSession;
+    snprintf(lastFile,sizeof(lastFile),"%s",latestPath);
+    lastFileState=latestState;
     return true;
 }
+
 bool saveInfo() {
     char body[1800];
     uint64_t total=SD_MMC.totalBytes(), used=SD_MMC.usedBytes();
@@ -280,7 +298,7 @@ void setup() {
         for(;;) delay(1000);
     }
     if(!statusLed::startTask()) fatalBoot("[LOGGER][FATAL] LED task allocation failed.");
-    report("\r\n[LOGGER] v0.3.1: UART0 RX=3 TX=1 / SD 1-bit / 60s files / 5s flush / LED blue=33");
+    report("\r\n[LOGGER] v0.3.2: UART0 RX=3 TX=1 / SD 1-bit / 60s files / 5s flush / LED blue=33");
     pinMode(4,OUTPUT); digitalWrite(4,LOW);
     if(!psramFound()) fatalBoot("[LOGGER][FATAL] PSRAM not found. No capture started.");
     size_t free=heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
@@ -302,10 +320,13 @@ void setup() {
         fatalBoot("[LOGGER][FATAL] SD mount failed. FAT32 / power / contacts; NO automatic format.");
     if(!SD_MMC.exists("/logs") && !SD_MMC.mkdir("/logs")) fatalBoot("[LOGGER][FATAL] mkdir failed.");
     if(!scanLogs()) fatalBoot("[LOGGER][FATAL] Cannot scan logs.");
-    session=maxDiskSession; // New boot always starts a new session on first data.
+    session=maxDiskSession;
+    uint64_t total=SD_MMC.totalBytes();
+    uint64_t used=SD_MMC.usedBytes();
+    uint64_t available=total>used?total-used:0;
     snprintf(msg,sizeof(msg),"[LOGGER] SD type=%u card=%llu filesystem=%llu free=%llu incomplete=%llu",
              SD_MMC.cardType(),(unsigned long long)SD_MMC.cardSize(),
-             (unsigned long long)SD_MMC.totalBytes(),(unsigned long long)freeBytes(),
+             (unsigned long long)total,(unsigned long long)available,
              (unsigned long long)incompleteFiles);
     report(msg);
     if(cfg::MIRROR_TO_PC) {
