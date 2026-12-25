@@ -1,149 +1,320 @@
-# ESP32-CAM SD Logger — نسخهٔ اولیه 0.2
+# ESP32-CAM UART Data Logger
 
-این پروژه برای ESP32-CAM کلاسیک AI-Thinker با PSRAM، کارت FAT32 و لاگ متنی UART طراحی شده است. دوربین، Wi-Fi و Bluetooth راه‌اندازی نمی‌شوند. تغییر در فریم‌ور tracker لازم نیست؛ همان خروجی لاگ UART0 با سرعت 115200 استفاده می‌شود.
+**Firmware version:** `v0.3.2`  
+**Target board:** AI-Thinker ESP32-CAM (classic ESP32, with PSRAM)  
+**Build system:** PlatformIO / Arduino-ESP32  
+**Primary use:** Continuous capture of the DC200 tracker UART log during bench and in-vehicle testing.
 
-## رفتار توافق‌شده
+## 1. Purpose
 
-- دریافت 115200، هشت بیت، بدون parity، یک stop bit.
-- فایل جدید برای هر بازهٔ ۶۰ ثانیه‌ای دارای داده؛ مبدأ بازه اولین دریافت هر نشست است.
-- انتقال داده به کارت و درخواست flush/fsync تقریباً هر ۵ ثانیه. در ازدحام صف، نوشتن زودتر آغاز می‌شود. زمان‌بندی وابسته به پاسخ کارت است، نه تضمین real-time.
-- دریافت مستقل از نوشتن SD، با بافر اولیه UART به اندازه 16 KiB و صف بلوکی در PSRAM تا 3 MiB؛ دست‌کم 512 KiB از PSRAM آزاد برای استفاده‌های دیگر باقی می‌ماند. اندازه دقیق هنگام بوت چاپ می‌شود.
-- تاریخ شمسی، ساعت تهران با اختلاف ثابت UTC+03:30. قالب نام تاریخ `YY-MM-DD` است؛ `05` یعنی سال 1405.
-- شروع نشست جدید در اولین دریافت پس از **بیش از** ۱۲۰ ثانیه سکوت. دقیقاً ۱۲۰ ثانیه نشست جدید محسوب نمی‌شود.
-- شماره فایل هر نشست از 0001 شروع می‌شود. هر راه‌اندازی مجدد logger نیز نشست جدید ایجاد می‌کند.
-- فضای خالی مستقیماً از FAT خوانده می‌شود؛ کارت قدیمی خودکار پاک یا فرمت نمی‌شود.
-- کمبود فضا یا خطای ذخیره: توقف ذخیره تا راه‌اندازی مجدد. فایل‌های قدیمی حفظ می‌شوند.
-- مانیتور کامپیوتر فعال است ولی best effort است؛ کندی آن اجازه ندارد مسیر SD را مسدود کند.
+This project turns an ESP32-CAM into an independent UART data logger. It was built to support debugging and field investigation of the DC200 tracker, especially problems that are intermittent or difficult to reproduce when the tracker is installed in a vehicle.
 
-## سیم‌کشی: با نسخهٔ bridge بدون SD فرق دارد
+The logger captures the tracker's UART output continuously and stores the original received bytes on a microSD card. The same incoming data can also be mirrored to a computer over a USB-to-TTL adapter for live viewing. This makes it possible to review the firmware's reported state, GNSS information, modem responses, AT command sequences, network events, and the timing of events before and after a problem occurs.
 
-کارت را فقط در حالت خاموش وارد یا خارج کنید. سیم قبلی tracker از GPIO13 را جدا کنید. GPIO14 ساعت SD است و نباید UART TX باشد. GPIO13 نیز به SD وصل است.
+The logger records the tracker's UART output; it does **not** directly measure the GNSS antenna signal or passively capture every internal modem interface.
 
-| مبدأ | مقصد | توضیح |
+## 2. Current firmware behavior
+
+The settings below describe the current source in `v0.3.2` (`include/config.h` and `src/main.cpp`). They supersede older README notes where values differ.
+
+| Item | Current behavior |
+|---|---|
+| UART | UART0, 115200 baud, 8 data bits, no parity, 1 stop bit (8N1) |
+| UART flow control | Disabled |
+| Tracker input | GPIO3 / U0R (tracker TX to logger RX) |
+| PC monitor output | GPIO1 / U0T (logger TX to USB-TTL RX) |
+| SD interface | `SD_MMC`, 1-bit mode |
+| SD clock | 10 MHz |
+| Log file interval | 60 seconds, measured from the first received block of the session |
+| File synchronization | Approximately every 5 seconds while data is being received |
+| New session | Created when the gap between received data exceeds 60 seconds; exactly 60 seconds does not start a new session |
+| UART RX buffer | 16 KiB |
+| PSRAM queue | Up to 3 MiB, while reserving at least 512 KiB of PSRAM for other use |
+| Maximum log-file payload | 1 MiB per file |
+| Reserved card space | 2 MiB; the logger stops before consuming this reserve |
+| PC mirroring | Enabled; best effort and lower priority than SD capture |
+| Camera / Wi-Fi / Bluetooth | Not initialized |
+
+The 60-second session-gap value is the current value in `include/config.h` (`SESSION_GAP_MS = 60000`). Do not use the older 120-second value found in previous documentation when describing this firmware build.
+
+## 3. Hardware and wiring
+
+Use a classic AI-Thinker ESP32-CAM board with working PSRAM and a FAT32-formatted microSD card.
+
+### 3.1 Tracker and computer connections
+
+| Source | Destination | Notes |
 |---|---|---|
-| TX لاگ tracker، GPIO43 در G500 | ESP32-CAM U0R / GPIO3 | منطق 3.3V |
-| GND tracker | GND ESP32-CAM | زمین مشترک |
-| ESP32-CAM U0T / GPIO1 | RX مبدل CH340 | نمایش در CuteCom |
-| GND مبدل CH340 | GND ESP32-CAM | زمین مشترک |
-| منبع 5V پایدار | پایه 5V برد ESP32-CAM | نه پایه 3.3V و نه برق 12V خودرو |
+| Tracker UART TX (GPIO43 on the G500 tracker) | ESP32-CAM U0R / GPIO3 | 3.3 V UART logic; logger receives tracker output |
+| Tracker GND | ESP32-CAM GND | Common ground is required |
+| ESP32-CAM U0T / GPIO1 | USB-to-TTL adapter RX | Sends the live log to the computer |
+| USB-to-TTL adapter GND | ESP32-CAM GND | Common ground |
+| Stable 5 V supply | ESP32-CAM 5V pin | Do not connect vehicle 12 V directly or power the board through its 3.3 V pin |
 
-**در حالت ثبت، TX مبدل CH340 باید از GPIO3 جدا باشد.** دو خروجی TX را به یکدیگر وصل نکنید. برای پروگرام، tracker TX را جدا و موقتاً CH340 TX را به GPIO3 وصل کنید. اگر از برد ESP32-CAM-MB استفاده می‌کنید، اتصال TX داخلی آن نیز باید هنگام ثبت جدا/ایزوله باشد.
+**Important:** During normal logging, disconnect the USB-to-TTL adapter's TX wire from GPIO3. The tracker TX and adapter TX must never drive the same RX pin at the same time. The adapter is used as an output monitor in normal operation. For programming, disconnect the tracker TX first and temporarily connect adapter TX to GPIO3 as required by the board's upload procedure.
 
-در این نسخه UART0 هم‌زمان دریافت و ارسال می‌کند: RX ورودی tracker است و TX خروجی کامپیوتر. این دو جهت مستقل‌اند؛ نیازی به دو کنترلر UART نداریم. GPIO0 بعد از پروگرام نباید به GND متصل بماند.
+The UART input is GPIO3, not GPIO13. Do not reuse SD or other board signals for UART wiring.
 
-کارت داخلی در SD_MMC تک‌بیتی استفاده می‌شود: CLK=14، CMD=15، D0=2. روی پایه‌های کارت اتصال UART قرار ندهید. GPIO4 برای خاموش‌کردن LED پایین نگه داشته می‌شود؛ کارت در حالت تک‌بیتی است.
+### 3.2 microSD connections
 
-## فایل‌های پروژه
+The on-board microSD slot is used through `SD_MMC` in 1-bit mode:
 
-- `platformio.ini`: نسخهٔ ثابت platform-espressif32 6.9.0، برد esp32cam، Arduino.
-- `include/config.h`: سرعت، بازه‌ها، حجم بافر، رزرو کارت و فعال‌بودن مانیتور.
-- `include/logic.h`: تبدیل تاریخ، استخراج timestamp، قواعد زمان‌بندی.
-- `src/main.cpp`: دریافت UART، صف PSRAM، ذخیره و فایل اطلاعات.
-- `tests/test_logic.cpp`: تست محلی قواعد تاریخ و زمان.
-- `VALIDATION.md`: نتیجهٔ بررسی‌های انجام‌شده و تست سخت‌افزاری مورد نیاز.
+| SD signal | ESP32-CAM GPIO |
+|---|---:|
+| CLK | GPIO14 |
+| CMD | GPIO15 |
+| D0 | GPIO2 |
 
-## نصب و اجرای اولیه
+GPIO13 is not used as the UART input in this build. Insert or remove the microSD card only while the logger is powered off.
 
-1. این ZIP را در یک پوشهٔ جدید باز کنید؛ نسخهٔ قبلی پروژه را نگه دارید.
-2. در VS Code و PlatformIO پوشه‌ای را باز کنید که `platformio.ini` داخل آن است.
-3. در ترمینال PlatformIO اجرا کنید:
+### 3.3 Status LED
 
-```bash
-pio run
+The current firmware uses one blue status LED output on **GPIO33**, active-low. The external LED connection uses a series resistor (for example, 330 Ω) from 3.3 V to the LED anode, with the LED cathode connected to GPIO33. GPIO33 is generally not available on the standard ESP32-CAM header and may require access to the appropriate board pad. Verify the pad against the exact board revision before soldering.
+
+GPIO4 is driven low by the firmware to keep the on-board flash LED off. The older GPIO0 LED wiring is not used by this version.
+
+## 4. Status LED indications
+
+The LED state is managed by a separate task, so the blink timing does not intentionally block UART reception or SD writes.
+
+| Logger state | Blue LED behavior |
+|---|---|
+| From the start of `setup()` until initialization completes | Steady ON |
+| Ready and waiting for tracker data | Slow blink: 500 ms ON / 500 ms OFF |
+| Data received, but a successful save/sync for the current receive period has not yet been confirmed | Slow blink: 500 ms ON / 500 ms OFF |
+| Data received and a save/sync covering the latest received data has been confirmed | Fast blink: 125 ms ON / 125 ms OFF |
+| No UART data for at least 5 seconds but less than the 60-second session gap | Steady ON |
+| No UART data for 60 seconds or more | Slow blink: 500 ms ON / 500 ms OFF |
+| Fatal logger fault or latched quality warning | OFF until reset |
+
+The silence threshold is `LED_SILENCE_MS = 5000`; the session-gap threshold is `SESSION_GAP_MS = 60000`. When data resumes, the LED returns to slow blink until a successful save/sync covering the new data is confirmed, then changes to fast blink.
+
+A warning can turn the LED off without necessarily stopping SD recording. Examples include UART overflow/frame/parity events or bytes that could not be mirrored to the PC. A fatal storage or queue fault can stop logging. Use the `[LOGGER]` messages and the information file to identify the actual cause; the LED alone does not distinguish every fault.
+
+## 5. Data capture and storage
+
+### 5.1 Capture pipeline
+
+UART reception runs independently from SD writing:
+
+1. UART0 receives the tracker's original byte stream.
+2. The RX task timestamps each received block using the logger's monotonic clock and places it in a PSRAM-backed queue.
+3. The RX task looks for the tracker's GPS time line to maintain an approximate wall-clock timestamp for file naming.
+4. If PC mirroring is enabled, the same received bytes are queued for best-effort output on UART0 TX.
+5. The main loop writes queued blocks to the SD card, synchronizes the active file periodically, and rotates files at the configured interval.
+
+The logger stores the original UART bytes. It does not intentionally remove ANSI sequences, convert line endings, or rewrite the tracker log text. File boundaries are based on received blocks, not complete text lines, so a long line can be split between adjacent files.
+
+### 5.2 File rotation and session numbering
+
+A new log file is opened when the first data block for a session arrives. Subsequent files are rotated in 60-second windows measured with the logger's monotonic clock. Empty intervals do not create empty files.
+
+A new session starts only when the interval between received data blocks is **greater than 60 seconds**. Exactly 60 seconds remains in the current session. Each session starts file numbering at `0001`. A reboot of the logger also creates a new session. On boot, the logger scans the existing `/logs` directory and continues with a session number above the highest session number found; existing files are not automatically deleted.
+
+Example names:
+
+```text
+/logs/1-0001-time_05-08-13_15-50-15.txt
+/logs/1-0002-time_05-08-13_15-51-15.txt
+/logs/2-0001-time_05-08-16_12-47-28.txt
 ```
 
-4. tracker را از RX جدا کنید، سیم‌بندی پروگرام را برقرار کنید و GPIO0 را هنگام بوت به GND وصل کنید. سپس:
+The filename structure is:
 
-```bash
-pio run -t upload --upload-port /dev/ttyUSB0
+```text
+<session>-<file-number>-time_<YY-MM-DD_HH-MM-SS>.txt
 ```
 
-نام پورت را با پورت واقعی خود جایگزین کنید. پروگرام‌کردن ESP32-CAM برنامهٔ قبلی آن را جایگزین می‌کند؛ فایل‌های کارت پاک نمی‌شوند.
+### 5.3 Open and completed files
 
-5. برق را قطع کنید. اتصال GPIO0 به GND و CH340 TX به GPIO3 را بردارید. کارت را وارد کنید و سیم‌های جدول ثبت را وصل کنید.
-6. CuteCom: پورت CH340، 115200، 8N1، flow control خاموش، local echo خاموش.
-7. ESP32-CAM را روشن کنید. ابتدا باید اطلاعات PSRAM و کارت و سپس این پیام دیده شود:
+While a file is being written, it has the `.open.txt` suffix:
+
+```text
+/logs/1-0003-time_05-08-13_15-52-15.open.txt
+```
+
+After a successful flush/sync and close, it is renamed to the completed `.txt` form. A file that remains `.open.txt` indicates that successful completion was not confirmed. The logger does not overwrite or automatically delete such files; inspect them as potentially incomplete data.
+
+### 5.4 Time source and filename timestamps
+
+The logger extracts GPS epoch time from tracker lines matching this pattern:
+
+```text
+[SYS]-Time: GPS: 1793794815, NTP:1793794814
+```
+
+The GPS epoch value is converted to the Solar Hijri calendar and Tehran time using a fixed UTC+03:30 offset. Filenames use the `YY-MM-DD_HH-MM-SS` form; for example, `05` is Solar Hijri year 1405.
+
+The timestamp is used to label the file's estimated start time. File-window boundaries themselves use the logger's monotonic clock, so a change in the received GPS time does not change the 60-second rotation interval.
+
+A timestamp of zero or one outside the supported 2020–2099 range is rejected. If no valid time has been received, the file is named with `time_UNKNOWN`. If a valid time arrives before that open file is finalized, the logger can calculate and apply the estimated start time when naming the completed file. Previously completed `UNKNOWN` files are not renamed later.
+
+The logger has no independent battery-backed RTC. After a logger reboot, it must receive a valid time from the tracker again. It does not independently verify that the tracker's GPS time is correct.
+
+## 6. Information and diagnostic file
+
+The logger maintains a small key-value information file on the SD card:
+
+```text
+/log-file-infirmation.txt
+/log-file-infirmation.tmp
+/log-file-infirmation.bak
+```
+
+The filename spelling `infirmation` is intentional in the current firmware source; use that exact name when looking for the file.
+
+The file contains information such as:
+
+- Number of completed and incomplete log files.
+- Total bytes written to log files.
+- Card and filesystem capacity, used space, and free space at the last update.
+- Last session and file number.
+- Last file name and state (`OPEN` or completed).
+- Logger state and last I/O error code.
+- UART overflow events and UART frame/parity errors since boot.
+- Software-dropped bytes and PC-monitor-dropped bytes since boot.
+- Calendar and timezone configuration.
+
+The information file is updated when a file is created or closed and after important errors, not every five seconds. It is written through a temporary file and synchronized before replacing the main file; a backup copy is retained. This reduces risk but is not a transactional guarantee against power loss. Counts are rebuilt from the SD directory on each boot if needed. Error counters are for the current boot and are not a permanent event history.
+
+## 7. Buffering, synchronization, and fault handling
+
+- The UART driver's RX buffer is configured to 16 KiB.
+- Received data is queued in PSRAM using blocks of up to 256 payload bytes plus block metadata.
+- The queue allocation is capped at 3 MiB and leaves at least 512 KiB of PSRAM unallocated. The actual allocation is printed during boot.
+- The logger requires PSRAM and at least 512 KiB of safely allocatable queue memory. It does not start capture if this requirement is not met.
+- The SD file is flushed and `fsync` is requested approximately every five seconds while data is being processed. Actual timing depends on the SD card and filesystem response.
+- The per-file payload budget is 1 MiB. The logger also reserves 2 MiB of card space and does not automatically format the card.
+
+The following conditions can stop SD capture until the logger is reset and the underlying issue is corrected:
+
+| State / error | Meaning |
+|---|---|
+| `SD_FULL` | Not enough free space to safely start the next file; existing files are retained |
+| `BUFFER_FULL` | The SD writer could not keep up and the PSRAM queue filled; queued old blocks are not silently overwritten |
+| `SD_OPEN_ERROR` / `SD_WRITE_ERROR` | File could not be opened or data could not be written reliably |
+| `SD_SYNC_ERROR` | Flush or `fsync` failed |
+| `SD_RENAME_ERROR` | Final rename of a completed file failed |
+| `INFO_WRITE_ERROR` | The information file could not be updated reliably |
+| Boot/mount/PSRAM errors | Logger does not announce READY and capture does not start |
+
+After a capture fault, PC mirroring may continue on a best-effort basis, but further SD storage is not guaranteed. The logger does not automatically delete old files, hot-swap the SD card, or guarantee recovery from a card failure.
+
+The five-second sync interval reduces the amount of data at risk but does not guarantee that only five seconds can be lost during sudden power removal. Data may also be in UART hardware buffers, the PSRAM queue, stdio buffers, the SD controller, or the card's internal cache. A power interruption can also damage FAT filesystem metadata.
+
+## 8. Build and upload
+
+### Requirements
+
+- Visual Studio Code with the PlatformIO extension, or PlatformIO Core.
+- ESP32-CAM AI-Thinker board with PSRAM.
+- USB-to-TTL adapter with 3.3 V UART logic.
+
+The project pins `platform-espressif32` to version `6.9.0` and uses the Arduino framework.
+
+### Build
+
+Open the project directory containing `platformio.ini`, then run:
+
+```bash
+pio run -e esp32cam
+```
+
+### Upload
+
+1. Power off the logger.
+2. Disconnect the tracker's TX wire from GPIO3.
+3. Connect the USB-to-TTL adapter TX to GPIO3 and adapter RX as required for serial monitoring/programming.
+4. Connect GPIO0 to GND for the ESP32-CAM programming boot mode.
+5. Power the board and upload:
+
+```bash
+pio run -e esp32cam -t upload --upload-port /dev/ttyUSB0
+```
+
+Replace `/dev/ttyUSB0` with the actual serial port on the host computer. On Windows, use the corresponding `COM` port.
+
+6. Power off the board, remove the GPIO0-to-GND connection, and disconnect adapter TX from GPIO3.
+7. Reconnect tracker TX to GPIO3 and keep adapter RX connected to GPIO1 if live PC monitoring is required.
+8. Insert the microSD card while the logger is powered off, then power it on.
+
+Uploading replaces the logger firmware but does not format or erase the microSD card.
+
+## 9. Normal startup and operation
+
+1. Prepare a FAT32 microSD card and insert it while the logger is powered off.
+2. Connect tracker TX, common ground, stable 5 V power, and (optionally) the USB-to-TTL monitor connection as described above.
+3. Open the computer's serial terminal at `115200 baud, 8N1`, with flow control and local echo disabled.
+4. Power on the logger. It initializes UART, checks PSRAM, mounts the SD card, scans existing logs, and prepares the optional PC monitor.
+5. Wait for:
 
 ```text
 [LOGGER] READY - start/restart tracker now.
 ```
 
-8. بعد از READY tracker را روشن یا ریست کنید. داده‌های پیش از READY جزء ثبت تضمین‌شده نیستند؛ آماده‌سازی کارت و اسکن فایل‌ها قبل از دریافت انجام می‌شود.
-9. حداقل ۷۰ ثانیه لاگ بفرستید. برای خارج‌کردن کارت، ابتدا ارسال tracker را متوقف کنید و حداقل ۶۵ ثانیه صبر کنید تا آخرین بازه بسته شود، سپس برق logger را قطع کنید. کارت را به کامپیوتر بزنید.
+6. Start or restart the tracker only after the READY message. Data sent before READY is not part of the guaranteed capture.
+7. Confirm that the blue LED changes from its startup indication and that new files appear under `/logs`.
 
-## خروجی کارت
+To remove the SD card, stop the tracker from transmitting and allow the active file to close. The file window is 60 seconds; wait until the active `.open.txt` file has been finalized, then power off the logger before removing the card. Do not remove the card while the logger is powered.
+
+## 10. Reviewing a capture
+
+- Copy the `/logs` directory and `log-file-infirmation.txt` from the SD card to the computer.
+- Sort log files by session number and file number to reconstruct the capture order.
+- Join adjacent files carefully if a complete continuous text stream is required; a line can cross a file boundary because rotation occurs on receive-block timing.
+- Check for `.open.txt` files before treating a session as complete.
+- Review the information file for UART overflow, UART errors, software-dropped bytes, and monitor-dropped bytes.
+- Use the SD files as the primary record. The live PC monitor is best effort and can drop bytes independently of SD capture.
+
+The supplied sample SD capture demonstrates the current naming convention, minute-based files, session numbering, and the information file. It is an example of logger output, not a guarantee that every future capture will have the same number of files or the same tracker content.
+
+## 11. Limitations and test status
+
+- This logger records the tracker's UART output; it does not measure RF signal strength at the antenna connector or decode private internal modem buses.
+- There is no hardware flow control or retransmission protocol between tracker and logger. Exact loss accounting for every possible UART hardware overrun is not guaranteed.
+- PC mirroring is best effort. A monitor drop does not necessarily mean the SD copy also dropped the same bytes.
+- `fsync` every five seconds is not a hard power-loss guarantee.
+- The card must be FAT32 and must be healthy. The firmware does not automatically format it.
+- The logger does not support safe live SD-card removal/insertion.
+- Large numbers of minute-based files can increase boot-time directory scanning.
+- The Solar Hijri filename conversion and timestamp parser are designed for the supported epoch range stated above; the logger does not independently validate the tracker's time source.
+
+The project includes local logic/status tests and a PlatformIO build configuration. Hardware validation should still be performed on the actual ESP32-CAM, SD card, power supply, and tracker wiring before relying on a capture for a critical investigation.
+
+## 12. Project layout
 
 ```text
-/logs/1-0001-time_05-07-22_14-30-32.txt
-/logs/1-0002-time_05-07-22_14-31-32.txt
-/log-file-infirmation.txt
-/log-file-infirmation.bak
+esp32cam-Data-logger/
+├── include/
+│   ├── config.h          # UART, SD, buffering, timing, and LED configuration
+│   ├── file_open.h       # Exclusive log-file creation helper
+│   ├── logic.h           # Timestamp parsing and file/session timing logic
+│   ├── status_led.h      # Status LED interface
+│   └── status_logic.h    # LED state machine
+├── src/
+│   ├── main.cpp          # UART capture, buffering, SD writing, metadata
+│   └── status_led.cpp    # GPIO33 status LED task
+├── tests/
+│   ├── test_file_open.cpp
+│   ├── test_logic.cpp
+│   └── test_status.cpp
+├── platformio.ini
+├── LED_GUIDE.md
+├── VALIDATION.md
+└── README.md
 ```
 
-فایل در حال نوشتن پسوند `.open.txt` دارد، مثلاً:
+## 13. Useful source references
 
-```text
-/logs/1-0003-time_05-07-22_14-32-32.open.txt
-```
+- `include/config.h` — current hardware pins, baud rate, timing, buffer limits, and LED configuration.
+- `src/main.cpp` — startup sequence, UART RX task, PSRAM queue, SD file rotation, sync, metadata, and error handling.
+- `include/logic.h` — GPS timestamp parsing, Solar Hijri conversion, session-gap and file-window calculations.
+- `include/status_logic.h` and `src/status_led.cpp` — status LED state machine and GPIO33 implementation.
+- `LED_GUIDE.md` — additional LED wiring and behavior notes. If any timing differs, use `include/config.h` and the compiled source as the authority for the current build.
+- `VALIDATION.md` — development checks and hardware test checklist.
 
-پس از sync و بسته‌شدن موفق، به نام نهایی `.txt` تغییر نام می‌دهد. هر دو در ویندوز قابل بازکردن‌اند. باقی‌ماندن `.open.txt` پس از قطع برق یعنی تکمیل آن تأیید نشده است؛ آن را حذف یا بازنویسی نمی‌کنیم. شماره نشست بعدی با اسکن فایل‌های کامل و ناتمام انتخاب می‌شود.
+## 14. References
 
-فایل‌ها بایت‌های اصلی UART را نگه می‌دارند؛ خط رنگی ANSI، داده خراب و CR/LF حذف یا تبدیل نمی‌شود. متن ASCII/UTF-8 معتبر در Notepad قابل خواندن است. خود پسوند txt دادهٔ باینری یا خراب را اصلاح نمی‌کند. مرز زمانی بر اساس زمان خواندن بلوک‌های حداکثر 256 بایتی است؛ خط می‌تواند بین دو فایل شکسته شود و زمان دریافت دقت سطح بلوک دارد.
-
-## زمان GPS
-
-فقط خطی با الگوی زیر مبناست:
-
-```text
-[SYS]-Time: GPS: 1791975632, NTP:0
-```
-
-این عدد برابر 1405/07/22 ساعت 14:30:32 تهران است. timestamp صفر یا خارج از بازهٔ 2020 تا پایان 2099 معتبر نیست. دریافت تکراری همان timestamp ساعت را دوباره عقب نمی‌برد. پس از نخستین زمان معتبر، ساعت با شمارنده یکنواخت logger پیش می‌رود و با مقادیر جدید GPS همگام می‌شود.
-
-نام، زمان برآوردی شروع بازه است نه لحظهٔ پایان نوشتن. بازهٔ فایل همیشه با شمارندهٔ یکنواخت اندازه‌گیری می‌شود، بنابراین تغییر GPS دوره را تغییر نمی‌دهد.
-
-اگر زمان هنوز معتبر نباشد، نام `time_UNKNOWN.open.txt` ساخته می‌شود. اگر زمان قبل از بسته‌شدن همان فایل برسد، هنگام نهایی‌کردن زمان ابتدای بازه برآورد و نام اصلاح می‌شود. **فایل‌های UNKNOWN که قبلاً بسته شده‌اند در نسخهٔ اولیه بعداً تغییر نام نمی‌گیرند**؛ داده آن‌ها حفظ می‌شود. ساعت بدون RTC مستقل است و پس از ریست باید دوباره از tracker دریافت شود. ممکن است زمان tracker قدیمی/اشتباه باشد؛ این logger صحت واقعی GPS را مستقل تأیید نمی‌کند.
-
-## فایل اطلاعات ساده
-
-متن `key=value` با پایان خط CRLF و این اطلاعات نوشته می‌شود:
-
-- تعداد فایل کامل و ناتمام، مجموع بایت‌های لاگ.
-- ظرفیت فایل‌سیستم، مصرف کارت و فضای آزاد در آخرین به‌روزرسانی.
-- نشست، شماره، نام و وضعیت آخرین فایل.
-- حالت logger و علت توقف.
-- تعداد رخدادهای سرریز UART و خطای frame/parity از بوت جاری.
-- بایت‌های کنارگذاشته‌شده نرم‌افزاری و بایت‌های نرسیده به مانیتور، از بوت جاری.
-- مبنای تقویم و منطقه زمانی.
-
-اطلاعات هنگام ایجاد/بستن فایل یا خطای مهم به‌روزرسانی می‌شود؛ هر پنج ثانیه بازنویسی نمی‌شود. فایل موقت sync و جایگزین نسخه اصلی می‌شود و نسخه قبلی در bak می‌ماند. این الگو تضمین تراکنش در قطع برق نیست. در هر بوت تعداد و حجم فایل‌ها از خود کارت بازسازی می‌شود. قبل از هر فایل جدید، نبود فایل اطلاعات نیز بررسی و اطلاعات بازسازی می‌شود. شمارنده‌های خطا از بوت جاری‌اند و تاریخچه دائمی خطا نیستند. تعداد دقیق بایت‌های ازدست‌رفته در سرریز سخت‌افزاری قابل محاسبه نیست.
-
-## حافظه و توقف
-
-هر دقیقه UART 115200/8N1 حداکثر نظری 691200 بایت تولید می‌کند. بودجه هر فایل 1 MiB و رزرو ثابت کارت 2 MiB است. هنگام پذیرش فایل جدید، حجم محافظه‌کارانه داده‌های صف نیز به بودجه افزوده می‌شود. آخرین چند مگابایت کارت عمداً مصرف نمی‌شود.
-
-صف PSRAM بر اساس حافظه آزاد تخصیص داده می‌شود. هر بلوک سربار زمان و طول هم دارد؛ `payload_max` حداکثر بایت داده است، نه تضمین زمان نگهداری. بلوک‌های نیمه‌پر ظرفیت مؤثر را کاهش می‌دهند. بدون PSRAM یا با کمتر از 512 KiB تخصیص ایمن، logger شروع نمی‌کند.
-
-- `SD_FULL`: فضای کافی برای شروع فایل بعدی نیست؛ فایل قبلی کامل می‌ماند، ادامه ذخیره متوقف می‌شود.
-- `BUFFER_FULL`: کارت/نوشتن آن‌قدر کند شده که صف پر شده؛ داده قدیمی بی‌صدا بازنویسی نمی‌شود. ثبت متوقف می‌شود و آخرین فایل ناتمام باقی می‌ماند.
-- `SD_WRITE_ERROR` / `SD_SYNC_ERROR` / `SD_RENAME_ERROR`: خطای ذخیره، sync یا نام‌گذاری؛ توقف تا رفع مشکل و ریست.
-- `INFO_WRITE_ERROR`: نوشتن اطلاعات قابل اعتماد نیست؛ توقف ذخیره.
-- شمارنده‌های خطا 32بیتی‌اند؛ در کارکرد بسیار طولانی امکان سرریز عدد وجود دارد.
-
-بعد از توقف، دریافت برای نمایش کامپیوتر ادامه دارد ولی ذخیرهٔ آن تضمین یا انجام نمی‌شود و داده‌های کنارگذاشته‌شده شمارش می‌شوند. حذف خودکار فایل قدیمی و وصل/جداکردن زنده کارت پشتیبانی نمی‌شود.
-
-## محدودیت‌های نسخهٔ اولیه
-
-- این برنامه تضمین بدون افت در خرابی کارت، توقف نامحدود SD، ریست یا قطع برق ندارد. برای تضمین قطعی، کنترل جریان/ارسال مجدد از tracker یا منبع تغذیه پشتیبان لازم است.
-- flush/fsync ریسک را کاهش می‌دهد ولی تضمین نمی‌کند فقط ۵ ثانیه در قطع برق از دست برود؛ صف، کنترلر کارت و FAT هم دخیل‌اند.
-- مانیتور هم‌سرعت ورودی است؛ پیام‌های وضعیت/تأخیر میزبان ممکن است باعث حذف بایت فقط در مانیتور شوند. معیار کیفیت ثبت، فایل SD و شمارنده‌های RX است، نه صرفاً نمایش CuteCom.
-- هنگام خطای SD ممکن است خود فایل اطلاعات نیز قابل به‌روزرسانی نباشد؛ پیام توقف روی TX هم چاپ می‌شود.
-- تعداد زیاد فایل‌های دقیقه‌ای (تا 1440 فایل در روز) زمان اسکن بوت را زیاد می‌کند. پوشه‌بندی روزانه فعلاً برای سادگی اضافه نشده است.
-- خطای mount قبلی شما هنوز باید روی سخت‌افزار بررسی شود. این پروژه کارت FAT32 را خودکار فرمت نمی‌کند. در خطا، تغذیه، کنتاکت، اتصال پایه‌ها و کارت دیگر بررسی شوند.
-
-## منابع API
-
-- https://docs.espressif.com/projects/arduino-esp32/en/latest/api/sdmmc.html
-- https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/uart.html
-- https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/external-ram.html
-
+- [Arduino-ESP32 SD_MMC API](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/sdmmc.html)
+- [ESP-IDF UART API](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/uart.html)
+- [ESP-IDF external RAM / PSRAM](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/external-ram.html)
